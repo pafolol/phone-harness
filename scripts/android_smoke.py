@@ -16,6 +16,7 @@ from phone_harness.android import Android
 
 SETTINGS = "com.android.settings"
 MARKER = "phsmoke"
+SEARCH_WORDS = ("search", "buscar")
 
 
 def png_size(data):
@@ -112,7 +113,7 @@ class Smoke:
                 (
                     n
                     for n in self.phone.send("tree")
-                    if "search" in (n["desc"] + " " + n["text"] + " " + n["id"]).lower()
+                    if any(w in (n["desc"] + " " + n["text"] + " " + n["id"]).lower() for w in SEARCH_WORDS)
                 ),
                 None,
             )

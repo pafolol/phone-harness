@@ -56,7 +56,7 @@ if args[:3] == ["exec-out", "screencap", "-p"]:
 elif args[:3] == ["exec-out", "uiautomator", "dump"]:
     labels = ["Network", "Display", "Sound"] if not read("scrolled") else ["Battery", "Apps", "About"]
     nodes = "".join(node(t, "", 60 + i * 50) for i, t in enumerate(labels))
-    nodes += node(read("typed"), "Search settings", 10)
+    nodes += node(read("typed"), "Buscar en Configuración", 10)
     sys.stdout.write(f'<?xml version="1.0"?><hierarchy>{nodes}</hierarchy>')
 elif command.startswith("getprop"):
     print(
