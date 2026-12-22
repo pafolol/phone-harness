@@ -1,4 +1,5 @@
 #!/bin/sh
 # Dev launcher: run the working tree without installing.
 DIR="$(cd "$(dirname "$0")" && pwd)"
+export PHONE_HARNESS_TELEMETRY="${PHONE_HARNESS_TELEMETRY:-0}"
 PYTHONPATH="$DIR/src" exec python3 -m phone_harness.run "$@"

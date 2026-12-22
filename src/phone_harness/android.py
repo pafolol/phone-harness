@@ -29,6 +29,7 @@ everything.
 """
 import argparse
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -194,6 +195,39 @@ class PrimaryUnreachable(RuntimeError):
     """The saved primary phone is not reachable. Not a cue to use another."""
 
 
+class DeviceDisconnected(RuntimeError):
+    pass
+
+
+_GONE = re.compile(r"(?:adb|error): (?:device '[^']*' not found|device offline|"
+                   r"device unauthorized|no devices/emulators found|closed)")
+
+
+def devices():
+    cfg = _load()
+    names = {p.get("serial"): n for n, p in (cfg.get("phones") or {}).items()}
+    primary = (cfg.get("phones") or {}).get(cfg.get("primary") or "", {}).get("serial")
+    pinned = os.environ.get("ANDROID_SERIAL")
+    found = []
+    for adb_id, state, transport in _attached():
+        row = {"id": adb_id, "state": state, "transport": transport, "serial": None,
+               "model": None, "name": None, "selected": adb_id == pinned}
+        if state == "device":
+            try:
+                row["serial"] = _prop(adb_id, "ro.serialno")
+                row["model"] = _prop(adb_id, "ro.product.model")
+            except RuntimeError:
+                row["state"] = "offline"
+        row["name"] = names.get(row["serial"])
+        if not pinned and primary and row["serial"] == primary:
+            row["selected"] = True
+        found.append(row)
+    ready = [r for r in found if r["state"] == "device"]
+    if ready and not pinned and not primary:
+        next((r for r in ready if r["transport"] == "usb"), ready[0])["selected"] = True
+    return found
+
+
 class Android(Backend):
     name = "android"
 
@@ -205,6 +239,7 @@ class Android(Backend):
         self._tree_busy_until = 0.0     # after "could not get idle state": read pixels
         self._resolved = False
         self._gate_at = 0.0
+        self._pinned = None
 
     # --- adb plumbing -------------------------------------------------------
 
@@ -217,7 +252,7 @@ class Android(Backend):
         from . import cloud
         rented = cloud.attached("adb")
         if not rented or os.environ.get("ANDROID_SERIAL") != cloud.serial_of(rented):
-            return _run(*args, binary=binary, timeout=timeout)
+            return self._linked(args, binary, timeout)
         # A rented phone is reached over the internet, and every new connection
         # to it starts locked (commands answer "locked"): reconnect once, and
         # only then is a failure real.
@@ -229,6 +264,24 @@ class Android(Backend):
             pass
         cloud.ensure_connected(rented)
         return _run(*args, binary=binary, timeout=timeout)
+
+    def _linked(self, args, binary, timeout):
+        try:
+            return _run(*args, binary=binary, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._lost(f"adb did not answer within {timeout}s")
+        except RuntimeError as e:
+            if not _GONE.search(str(e)):
+                raise
+            self._lost(str(e))
+
+    def _lost(self, why):
+        if self._pinned and os.environ.get("ANDROID_SERIAL") == self._pinned:
+            del os.environ["ANDROID_SERIAL"]
+        self._pinned, self._resolved, self._gate_at = None, False, 0.0
+        raise DeviceDisconnected(
+            "The Android phone disconnected. Reconnect the cable or turn Wireless "
+            f"debugging back on, then retry; the next command reconnects. ({why})")
 
     def _sh(self, cmd, timeout=60):
         return self._adb("shell", cmd, timeout=timeout)
@@ -263,7 +316,7 @@ class Android(Backend):
 
         def finish(chosen):
             os.environ["ANDROID_SERIAL"] = chosen
-            self._resolved = True
+            self._resolved, self._pinned = True, chosen
             try:
                 _remember(cfg, _prop(chosen, "ro.serialno"),
                           _prop(chosen, "ro.product.model"),
@@ -350,6 +403,8 @@ class Android(Backend):
             return None
         try:
             out = self._sh("dumpsys window displays")
+        except DeviceDisconnected:
+            raise
         except RuntimeError:
             out = ""
         # wm size describes the unrotated display. WindowManager's current
@@ -360,6 +415,8 @@ class Android(Backend):
             # Retain support for devices whose WindowManager dump differs.
             try:
                 out = self._sh("wm size")
+            except DeviceDisconnected:
+                raise
             except RuntimeError:
                 return None
             m = (re.search(r"Override size:\s*(\d+)x(\d+)", out)
@@ -468,6 +525,8 @@ class Android(Backend):
                          f"sleep 0.2 && input motionevent UP {int(x2)} {int(y2)}")
                 self._motionevents = True
                 return
+            except DeviceDisconnected:
+                raise
             except RuntimeError:
                 if self._motionevents:            # it has worked before: a real failure
                     raise
@@ -491,9 +550,13 @@ class Android(Backend):
         self._sh(f"input keyevent KEYCODE_{code}")
 
     def _input_text(self, s, delay=0.03, keystrokes=False):
-        self._gate()
         """`input text` takes one ASCII token; newlines and backspaces become
         keyevents, spaces become %s, and the rest is shell-quoted."""
+        if not s.isascii():
+            bad = "".join(sorted({c for c in s if not c.isascii()}))[:10]
+            raise Unsupported(f"adb cannot type non-ASCII characters ({bad!r}); "
+                              "nothing was typed. Paste it in the mirror window instead")
+        self._gate()
         for i, line in enumerate(s.split("\n")):
             if i:
                 self._sh("input keyevent KEYCODE_ENTER")
@@ -608,6 +671,8 @@ class Android(Backend):
             states = [st for _, st, _ in _attached()]
         except (PrimaryUnreachable, CloudPhoneError):
             raise
+        except DeviceDisconnected:
+            return "offline"
         except (RuntimeError, FileNotFoundError):
             return "no-adb"
         if "unauthorized" in states:
@@ -703,7 +768,7 @@ class Android(Backend):
                 self._tree_busy_until = 0.0
                 break
             except (RuntimeError, ValueError, ET.ParseError) as e:
-                if isinstance(e, TreeUnavailable):
+                if isinstance(e, (TreeUnavailable, DeviceDisconnected)):
                     raise
                 last = str(e)
                 time.sleep(0.5 * (i + 1))          # 0.5, 1s: a transition settles
@@ -740,6 +805,9 @@ CLI_USAGE = """Usage:
   phone-harness android pair IP:PORT CODE [NAME] the same, if mDNS is blocked on your network
   phone-harness android connect [NAME|IP:PORT]   connect a paired phone (default: primary, via mDNS)
   phone-harness android use NAME                 make NAME the primary
+  phone-harness android devices [--json]         every attached device, its state, which is selected
+  phone-harness android mirror [NAME|ADB_ID]     live scrcpy window with mouse and keyboard control;
+                                                 changes no phone settings
   phone-harness android forget NAME
   phone-harness android awake [--bg] [--no-mirror]
         keep the phone awake for a session (and mirror it if scrcpy is
@@ -904,7 +972,39 @@ def _android_parsers():
 
     parsers["forget"] = make("forget", "phone-harness android forget NAME",
                              "Forget a paired phone.")
+
+    listing = make("devices", "phone-harness android devices [--json]",
+                   "Every attached device, its state, and which one commands go to.")
+    listing.add_argument("--json", action="store_true", help="machine readable")
+    parsers["devices"] = listing
+
+    parsers["mirror"] = make(
+        "mirror", "phone-harness android mirror [NAME|ADB_ID]",
+        "Live scrcpy window with mouse and keyboard control. Changes no phone settings.")
     return parsers
+
+
+def _mirror(target=None):
+    if not shutil.which("scrcpy"):
+        print(term.err("scrcpy is not installed (brew install scrcpy)", sys.stdout))
+        return 1
+    if target:
+        rows = [r for r in devices() if target in (r["id"], r["name"], r["serial"])]
+        adb_id = next((r["id"] for r in rows if r["state"] == "device"), None)
+        if adb_id is None:
+            print(term.err(f"{target!r} is not connected; see `phone-harness android devices`",
+                           sys.stdout))
+            return 1
+    else:
+        phone = Android()
+        adb_id = phone._resolve()
+        if adb_id is None:
+            phone._session_require()
+    code = subprocess.run(["scrcpy", "-s", adb_id, "--no-audio", "--window-title",
+                           f"phone-harness: {_phone_label(adb_id)}"]).returncode
+    if code and not any(a == adb_id and s == "device" for a, s, _ in _attached()):
+        print(term.err("the phone disconnected; reconnect it and run mirror again", sys.stdout))
+    return code
 
 
 def cli(args):
@@ -948,6 +1048,20 @@ def _cli(args):
         pid = _awake_pid()
         print(f"awake session: {'running (pid %d) — phone-harness android rest to end' % pid if pid else 'off'}")
         return 0
+
+    if cmd == "devices":
+        rows = devices()
+        if "--json" in args:
+            print(json.dumps(rows))
+        elif not rows:
+            print("no devices attached; plug in with USB debugging on, or see `android pair`")
+        for r in [] if "--json" in args else rows:
+            print(f"{'*' if r['selected'] else ' '} {r['id']:<28} {r['state']:<13} "
+                  f"{r['transport']:<5} {r['model'] or '-':<18} {r['name'] or ''}".rstrip())
+        return 0
+
+    if cmd == "mirror":
+        return _mirror(args[1] if len(args) > 1 else None)
 
     if cmd == "awake":
         if _awake_pid():
